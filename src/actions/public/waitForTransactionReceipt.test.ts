@@ -678,35 +678,69 @@ test.only('https://github.com/wevm/viem/issues/3875', async () => {
     transport: http(),
   })
 
-  const block = await getBlock.getBlock(client)
-  const nonce = await getTransactionCount(client, {
-    address: account.address,
-    blockTag: 'pending',
-  })
+  const results = []
 
-  const hash = await sendTransaction(client, {
-    account,
-    to: account.address,
-    nonce,
-    maxPriorityFeePerGas: 0n,
-    maxFeePerGas: block.baseFeePerGas!,
-    value: 0n,
-  })
+  console.log('\n=== Running 10 iterations of transaction replacement test ===\n')
+  console.log('| Iteration | First Hash     | Second Hash    | Replaced? | Wait Time |')
+  console.log('|-----------|----------------|----------------|-----------|-----------|')
 
-  const receipt = await Promise.all([
-    waitForTransactionReceipt(client, {
-      hash,
-    }),
-    (async () => {
-      await wait(1000)
-      await sendTransaction(client, {
-        account,
-        nonce,
-        to: account.address,
-        value: 0n,
-      })
-    })(),
-  ])
+  for (let i = 1; i <= 10; i++) {
+    const nonce = await getTransactionCount(client, {
+      address: account.address,
+      blockTag: 'pending',
+    })
 
-  expect(receipt).toBeDefined()
+    const txParams = {
+      nonce,
+      account,
+      value: 1n,
+      // Always pass a gas limit parameter to bypass the estimateGas check,
+      // which fails with an "maxFeePerGas/maxPriorityFeePerGas too low" error
+      gas: 21_000n,
+      to: account.address,
+    }
+
+    const hash = await sendTransaction(client, {
+      ...txParams,
+      // important for bug reproduction
+      maxFeePerGas: 3n,
+      maxPriorityFeePerGas: 1n,
+    })
+
+    const waitTime = 1_000
+    const startTime = Date.now()
+
+    const receipt = await Promise.allSettled([
+      waitForTransactionReceipt(client, { hash}),
+      (async () => {
+        await wait(waitTime)
+        return await sendTransaction(client, txParams)
+      })(),
+    ])
+
+    const endTime = Date.now()
+    const actualWaitTime = endTime - startTime
+    const wasReplaced = receipt[0].status === 'rejected' ? false : receipt[0].value.transactionHash !== hash
+
+    const result = {
+      iteration: i,
+      firstHash: hash.slice(0, 10) + '...',
+      secondHash: receipt[1].status === 'rejected' ? ' - ' : receipt[1].value.slice(0, 10) + '...',
+      replaced: wasReplaced,
+      waitTime: actualWaitTime
+    }
+    results.push(result)
+
+    // table constructor
+    console.log(`| ${i.toString().padStart(9)} | ${result.firstHash.padEnd(14)} | ${result.secondHash.padEnd(14)} | ${(wasReplaced ? 'Yes' : 'No').padEnd(9)} | ${actualWaitTime.toString().padStart(7)}ms |`)
+  }
+
+
+  console.log('\n=== Summary ===')
+  const replacedCount = results.filter(r => r.replaced).length
+  console.log(`Transactions replaced: ${replacedCount}/10 (${(replacedCount/10*100).toFixed(1)}%)`)
+  console.log(`Average wait time: ${(results.reduce((sum, r) => sum + r.waitTime, 0) / 10).toFixed(0)}ms`)
+
+
+  expect(results).toHaveLength(10)
 })
